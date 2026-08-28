@@ -1,7 +1,8 @@
-# LogRelay CTF 
+# LogRelay CTF
 
 一个从漏洞原理出发重新设计的 Log4j 反序列化靶场（CVE 未分配，对应 Apache
 logging-log4j2 issue #4255 的白名单绕过问题）。
+
 
 ## 挑战背景
 
@@ -168,6 +169,67 @@ python3 tools/logrelay.py rce -t 127.0.0.1 -p 5514 -c "touch /tmp/PWNED"
 docker compose exec gateway ls -la /tmp
 ```
 
+## 如何证明这是 log4j `FilteredObjectInputStream` 漏洞
+
+### 1. 对照组实验（一键）
+
+```bash
+python3 tools/proof.py -t 127.0.0.1 -p 5514 \
+    --health http://127.0.0.1:8081/health
+```
+
+| 实验 | 载荷 | 预期 | 实测 |
+|---|---|---|---|
+| C1 | 裸 URLDNS（不套信封，顶层即 `java.net.URL`） | `rejected +1` | PASS（`Class is not allowed for deserialization`） |
+| C2 | 信封 URLDNS | `accepted +1` | PASS（内层流无过滤） |
+| C3 | 信封 CC6（`touch /tmp/PROOF_<pid>`） | `accepted +1` 且命令落地 | PASS |
+
+同一个 gadget 有/无信封结果完全相反：拦截确实由 FOIS 的 `resolveClass`
+白名单执行，绕过点是白名单看不见的信封内部。
+
+### 2. 字节级证据：FOIS 只看到三个类
+
+`proof.py` 会解析信封 payload 的外层对象图，打印 FOIS `resolveClass`
+实际检查到的类，实测只有：
+
+```text
+org.apache.logging.log4j.core.impl.Log4jLogEvent$LogEventProxy
+java.rmi.MarshalledObject
+[B
+```
+
+所有 gadget 类（`TiedMapEntry`、`LazyMap`、`InvokerTransformer`…）只存在于
+`objBytes` 的内嵌序列化流里，外层解析根本不会经过它们——这就是
+`resolveClass` 型白名单的盲区。
+
+### 3. 关键路径阻断实验
+
+给服务端 JVM 加 `-Djdk.serialFilter=!java.rmi.MarshalledObject` 后，同一
+payload 全部变为 `rejected`（`InvalidClassException: filter status:
+REJECTED`）→ 证明 `MarshalledObject` 在攻击的必经路径上，且 FOIS 的过滤
+机制确实在生效。
+
+把受害端 commons-collections 换成 3.2.2 再打 C3：`accepted` 照旧但命令
+不执行（静默）→ 证明绕过与 gadget 版本无关，RCE 依赖的是 gadget 库。
+
+### 4. 源码/字节码核对
+
+- log4j-api 2.24.3 的 `SerializationUtil.class` 字节码确实包含
+  `java.rmi.MarshalledObject`（可 `javap -p -c` 核对
+  `org.apache.logging.log4j.util.internal.SerializationUtil`）；
+- `LogEventProxy` 有 `marshalledMessage` 字段、`readResolve()`、`message()`，
+  `message()` 里调用 `marshalledMessage.get()` 并吞掉所有异常；
+- 网关日志里的 `processed event ... msg=null` 就是"异常被吞、回退到
+  `SimpleMessage`"的运行现场。
+
+### 5. 排除其他漏洞
+
+- **不是 Log4Shell**：不经过日志字符串、不使用 JNDI/LDAP，触发点是反序列化
+  代理 `readResolve`；
+- **不是纯应用层反序列化漏洞**：接收端只调用
+  `FilteredObjectInputStream.readObject()`，从没碰过
+  `MarshalledObject.get()`——`get()` 是 Log4j 的 `LogEventProxy` 自动调用的。
+
 ### 对照组
 
 把同样的 gadget **不套信封**直接发给采集端口，会被 FOIS 拒绝：
@@ -195,6 +257,7 @@ payload 会让 `accepted +1`，裸 gadget 会让 `rejected +1`。
 | `chains.py` | 内层 gadget：URLDNS（检测）与 CC6（RCE），字节级手写 |
 | `envelope.py` | LogEventProxy → MarshalledObject 信封（绕过核心） |
 | `logrelay.py` | 命令行入口：build / detect / rce / wrap |
+| `proof.py` | 对照组证明脚本（C1/C2/C3 + 字节级类名解析） |
 
 常用命令：
 
@@ -208,7 +271,7 @@ java -jar ysoserial.jar CommonsCollections6 "id" | \
   python3 tools/logrelay.py wrap -t 127.0.0.1 -p 5514 --gadget -
 ```
 
-## 防御对照
+## 防御对照（同一个环境里的"加固题"）
 
 在 `docker-compose.yml` 的 `gateway` 服务加一个环境变量即可（Gradle
 启动脚本会自动把 `JAVA_OPTS` 传给 JVM）：
@@ -231,4 +294,4 @@ java -jar ysoserial.jar CommonsCollections6 "id" | \
 ## 免责声明
 
 仅用于授权环境与 CTF 教学。靶场默认对所有人开放采集端口，请勿暴露到公网。
-请勿用于未授权环境进行任何测试
+请勿用于任何未授权环境进行测试
